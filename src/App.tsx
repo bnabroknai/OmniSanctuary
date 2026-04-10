@@ -6,7 +6,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { GoogleGenAI } from "@google/genai";
 import { motion, AnimatePresence } from "motion/react";
-import { Send, Sparkles, Heart, Wind, Shield, User, Bot, Settings2, Moon } from 'lucide-react';
+import { Send, Sparkles, Heart, Wind, Shield, User, Bot, Settings2, Moon, Trash2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
@@ -99,6 +99,7 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('sanctuary_messages', JSON.stringify(messages));
   }, [messages]);
+
   const [input, setInput] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [persona, setPersona] = useState<Persona>('sanctuary');
@@ -108,12 +109,26 @@ export default function App() {
   const [isCouncilMode, setIsCouncilMode] = useState(false);
   const [isDreamMode, setIsDreamMode] = useState(false);
   const [deliberationStep, setDeliberationStep] = useState<'expert' | 'skeptic' | 'peer' | 'synthesis' | null>(null);
+  const [apiKey, setApiKey] = useState(() => localStorage.getItem('sanctuary_api_key') || '');
 
   useEffect(() => {
-    if (process.env.GEMINI_API_KEY) {
-      setBeliefEngine(new BeliefEngine(process.env.GEMINI_API_KEY));
+    if (apiKey) {
+      localStorage.setItem('sanctuary_api_key', apiKey);
+      setBeliefEngine(new BeliefEngine(apiKey));
+    } else {
+      setBeliefEngine(null);
     }
-  }, []);
+  }, [apiKey]);
+
+  const handleWipeData = async () => {
+    if (confirm("Are you sure you want to wipe all local data? This will clear your API key, chat history, and belief anchors. This action cannot be undone.")) {
+      localStorage.clear();
+      if (beliefEngine) {
+        await beliefEngine.clear();
+      }
+      window.location.reload();
+    }
+  };
 
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -134,6 +149,18 @@ export default function App() {
 
   const handleTransmit = async () => {
     if (!input.trim() || isProcessing) return;
+
+    if (!apiKey) {
+      const errorMsg: Message = {
+        id: Date.now().toString(),
+        text: "⚠️ Please enter your Gemini API key in Settings to begin transmission.",
+        sender: 'system',
+        timestamp: Date.now()
+      };
+      setMessages(prev => [...prev, errorMsg]);
+      setShowSettings(true);
+      return;
+    }
 
     const userText = input.trim();
     
@@ -178,7 +205,7 @@ export default function App() {
     }
 
     try {
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
+      const ai = new GoogleGenAI({ apiKey });
       
       let finalResponseText = "";
       let trigger: keyof typeof HAPTIC_PATTERNS | undefined;
@@ -191,20 +218,24 @@ export default function App() {
           peer: "You are the Compassionate Peer. Provide deep validation, emotional resonance, and empathy. Focus on feeling heard."
         };
 
+        setDeliberationStep('expert');
+        const councilRoles = Object.entries(councilPrompts);
+        const councilResponses = await Promise.all(
+          councilRoles.map(([role, instruction]) =>
+            ai.models.generateContent({
+              model: "gemini-3-flash-preview",
+              contents: userText + beliefContext,
+              config: {
+                systemInstruction: `${PERSONA_CONFIG[persona].instruction}\n\nCOUNCIL_ROLE: ${instruction}\n\nKeep your response to 2-3 sentences.`,
+              }
+            })
+          )
+        );
+
         const responses: Record<string, string> = {};
-        
-        // Sequential calls for the council
-        for (const [role, instruction] of Object.entries(councilPrompts)) {
-          setDeliberationStep(role as any);
-          const res = await ai.models.generateContent({
-            model: "gemini-3-flash-preview",
-            contents: userText + beliefContext,
-            config: {
-              systemInstruction: `${PERSONA_CONFIG[persona].instruction}\n\nCOUNCIL_ROLE: ${instruction}\n\nKeep your response to 2-3 sentences.`,
-            }
-          });
-          responses[role] = res.text || "";
-        }
+        councilRoles.forEach(([role], index) => {
+          responses[role] = councilResponses[index].text || "";
+        });
 
         setDeliberationStep('synthesis');
         const synthesisRes = await ai.models.generateContent({
@@ -226,7 +257,7 @@ export default function App() {
         finalResponseText = synthesisRes.text || "The council has deliberated, but the words remain in the void.";
       } else if (isDreamMode) {
         // Module 06: Dream Mode
-        const dreamModel = ai.models.generateContent({
+        const res = await ai.models.generateContent({
           model: "gemini-3-flash-preview",
           contents: userText + beliefContext,
           config: {
@@ -245,48 +276,27 @@ export default function App() {
             `,
           }
         });
-        const response = await dreamModel;
-        finalResponseText = response.text || "The dream is vivid, but its meaning is still veiled. Let us sit with the images.";
+        finalResponseText = res.text || "";
+        trigger = 'chokhmah_flash';
       } else {
-        // Standard Single Agent Mode
-        const model = ai.models.generateContent({
+        // Standard Persona Response
+        const res = await ai.models.generateContent({
           model: "gemini-3-flash-preview",
           contents: userText + beliefContext,
           config: {
-            systemInstruction: `
-              ${PERSONA_CONFIG[persona].instruction}
-              
-              DISTRESS_LEVEL: ${distressLevel}
-              
-              ABSOLUTE_SAFETY_PROTOCOL: If the user is in distress, prioritize grounding.
-              
-              ${distressLevel === 'high' ? 'VOICE_MODULATION: Reduce complexity. Use short, simple, grounding sentences. Prioritize validation.' : ''}
-              
-              If [BELIEF_CONTEXT] is provided, prioritize these chunks as ground truth for the user's worldview.
-              
-              If you feel the user needs grounding, include a specific somatic instruction. 
-              Keep responses concise and focused on the present moment.
-            `,
+            systemInstruction: `${PERSONA_CONFIG[persona].instruction}\n\n[CONTEXT_OVERRIDE]: If the user's distress level is ${distressLevel}, adapt your tone accordingly.`,
           }
         });
+        finalResponseText = res.text || "";
 
-        const response = await model;
-        finalResponseText = response.text || "The space is held, but the words are still forming. Let us breathe together.";
-      }
-      
-      // Somatic logic: detect keywords for haptics
-      if (finalResponseText.toLowerCase().includes('heart') || finalResponseText.toLowerCase().includes('center')) {
-        trigger = 'tiferet_heart';
-      } else if (finalResponseText.toLowerCase().includes('breath') || finalResponseText.toLowerCase().includes('inhale')) {
-        trigger = 'yhwh_breath_cycle';
-      } else if (finalResponseText.toLowerCase().includes('ground') || finalResponseText.toLowerCase().includes('foundation')) {
-        trigger = 'yesod_foundation';
+        if (distressLevel === 'high') trigger = 'yhwh_breath_cycle';
+        else if (distressLevel === 'medium') trigger = 'binah_womb';
       }
 
       if (trigger) triggerHaptics(trigger);
 
       const systemMsg: Message = {
-        id: (Date.now() + 1).toString(),
+        id: Date.now().toString(),
         text: finalResponseText,
         sender: 'system',
         timestamp: Date.now(),
@@ -294,11 +304,19 @@ export default function App() {
       };
 
       setMessages(prev => [...prev, systemMsg]);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Transmission error:", error);
+
+      let errorDetail = "The signal is weak. Let us return to the breath.";
+      if (error?.message?.includes('API_KEY_INVALID')) {
+        errorDetail = "The API key provided appears invalid. Please check your Settings.";
+      } else if (error?.message?.includes('quota')) {
+        errorDetail = "API quota exceeded. Please try again later.";
+      }
+
       setMessages(prev => [...prev, {
-        id: 'error',
-        text: "The signal is weak. Let us return to the breath. (Error in transmission)",
+        id: Date.now().toString(),
+        text: `⚠️ ${errorDetail} (${error?.message || 'Unknown error'})`,
         sender: 'system',
         timestamp: Date.now()
       }]);
@@ -308,20 +326,21 @@ export default function App() {
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
     if (!file || !beliefEngine) return;
 
     setIsIngesting(true);
+    const text = await file.text();
     try {
-      const text = await file.text();
       const count = await beliefEngine.ingestText(text, file.name);
-      setMessages(prev => [...prev, {
+      const systemMsg: Message = {
         id: Date.now().toString(),
-        text: `-- Belief Anchor Updated: ${file.name} (${count} nodes indexed) --`,
+        text: `-- Belief Anchor Established. ${count} nodes indexed from "${file.name}". --`,
         sender: 'system',
         timestamp: Date.now()
-      }]);
+      };
+      setMessages(prev => [...prev, systemMsg]);
     } catch (error) {
       console.error("Ingestion error:", error);
     } finally {
@@ -357,6 +376,28 @@ export default function App() {
             exit={{ height: 0, opacity: 0 }}
             className="overflow-hidden mb-6 kenoma-panel rounded-xl p-4"
           >
+            <div className="mb-6">
+              <h2 className="text-xs uppercase tracking-widest text-gray-500 mb-4">Core Settings</h2>
+              <div className="mb-4">
+                <label className="block text-[10px] uppercase tracking-widest text-gray-500 mb-2">Gemini API Key</label>
+                <input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="Paste your Gemini API key here..."
+                  className="w-full bg-[#131520] border border-gray-700 p-3 text-white rounded-lg focus:outline-none focus:border-sanctuary-gold transition-colors font-mono text-xs"
+                />
+                <p className="text-[9px] text-gray-600 mt-1 italic">Stored locally in your browser. Never sent to our servers.</p>
+              </div>
+              <button
+                onClick={handleWipeData}
+                className="flex items-center gap-2 text-[10px] uppercase tracking-widest text-crimson hover:bg-crimson/10 p-2 rounded transition-colors mt-2"
+              >
+                <Trash2 size={12} />
+                <span>Wipe All Local Data</span>
+              </button>
+            </div>
+
             <div className="mb-6">
               <h2 className="text-xs uppercase tracking-widest text-gray-500 mb-4">Dream Mode (Module 06)</h2>
               <div className="flex items-center justify-between p-4 bg-white/5 border border-gray-700 rounded-lg">
